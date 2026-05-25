@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import type { Document, AnyBulkWriteOperation } from "mongodb";
+import { ObjectId, type Document, type AnyBulkWriteOperation } from "mongodb";
 
 const CHECKS_COLLECTION = "checks";
 const BACKUP_COLLECTION = "checks_backup";
@@ -11,6 +11,14 @@ interface MigrationStats {
 	totalMigrated: number;
 	totalFailed: number;
 }
+
+type SourceCheckDocument = Document & {
+	_id: ObjectId;
+	createdAt?: Date;
+	monitorId?: ObjectId;
+	teamId?: ObjectId;
+	type?: string;
+};
 
 const getDb = () => {
 	const db = mongoose.connection.db;
@@ -32,18 +40,23 @@ const restoreFromBackup = async () => {
 		await db.collection(CHECKS_COLLECTION).drop();
 	}
 
-	await db.collection(BACKUP_COLLECTION).rename(CHECKS_COLLECTION);
+	await db.collection(BACKUP_COLLECTION).rename(CHECKS_COLLECTION, { dropTarget: true });
 };
 
 const backupAndDropExistingCollection = async () => {
 	const db = getDb();
+	const backupExists = await db.listCollections({ name: BACKUP_COLLECTION }).toArray();
+	if (backupExists.length > 0) {
+		const collections = await db.listCollections({ name: CHECKS_COLLECTION }).toArray();
+		if (collections.length > 0) {
+			await db.collection(CHECKS_COLLECTION).drop();
+		}
+		return true;
+	}
+
 	const collections = await db.listCollections({ name: CHECKS_COLLECTION }).toArray();
 	if (collections.length === 0) {
 		return false;
-	}
-	const backupExists = await db.listCollections({ name: BACKUP_COLLECTION }).toArray();
-	if (backupExists.length > 0) {
-		throw new Error(`Backup collection "${BACKUP_COLLECTION}" already exists. ` + `Please remove it manually before running migration.`);
 	}
 
 	await db
@@ -76,7 +89,6 @@ const createTimeSeriesCollection = async (backedUp: boolean) => {
 				{ key: { "metadata.monitorId": 1, createdAt: -1 } },
 				{ key: { "metadata.teamId": 1, createdAt: -1 } },
 				{ key: { "metadata.monitorId": 1, "metadata.type": 1, createdAt: -1 } },
-				{ key: { "metadata.teamId": 1, status: 1, createdAt: -1 } },
 			]);
 	} catch (error) {
 		if (backedUp) {
@@ -119,49 +131,50 @@ const migrateBackupData = async (backedUp: boolean): Promise<MigrationStats> => 
 	};
 
 	try {
-		const source = db.collection(BACKUP_COLLECTION);
+		const source = db.collection<SourceCheckDocument>(BACKUP_COLLECTION);
 		const target = db.collection(CHECKS_COLLECTION);
+		let lastProcessedId: ObjectId | null = null;
 
 		stats.totalSource = await source.countDocuments();
 
-		const cursor = source.find().addCursorFlag("noCursorTimeout", true);
-		const operations: AnyBulkWriteOperation<Document>[] = [];
-		const invalidDocs: Document[] = [];
+		while (true) {
+			const batch = await source
+				.find(lastProcessedId ? { _id: { $gt: lastProcessedId } } : {})
+				.sort({ _id: 1 })
+				.limit(BATCH_SIZE)
+				.toArray();
 
-		while (await cursor.hasNext()) {
-			const doc = await cursor.next();
-			if (!doc) {
-				continue;
+			if (batch.length === 0) {
+				break;
 			}
 
-			if (!validateDocument(doc)) {
-				invalidDocs.push(doc);
-				continue;
+			const operations: AnyBulkWriteOperation<Document>[] = [];
+
+			for (const doc of batch) {
+				if (!validateDocument(doc)) {
+					await storeFailedDocument(doc, "Missing required fields (createdAt, monitorId, teamId, or type)");
+					stats.totalFailed++;
+					continue;
+				}
+
+				const { _id, monitorId, teamId, type, ...rest } = doc;
+				void _id;
+				const metadata = { monitorId, teamId, type };
+				operations.push({ insertOne: { document: { ...rest, metadata } } });
 			}
 
-			const { _id, monitorId, teamId, type, ...rest } = doc;
-			void _id;
-			const metadata = { monitorId, teamId, type };
-			operations.push({ insertOne: { document: { ...rest, metadata } } });
-
-			if (operations.length >= BATCH_SIZE) {
+			if (operations.length > 0) {
 				const result = await target.bulkWrite(operations, { ordered: false });
 				stats.totalMigrated += result.insertedCount;
-				operations.length = 0;
 			}
-		}
 
-		if (operations.length) {
-			const result = await target.bulkWrite(operations, { ordered: false });
-			stats.totalMigrated += result.insertedCount;
-		}
+			const lastDocument = batch.at(-1);
+			if (!lastDocument) {
+				break;
+			}
 
-		for (const doc of invalidDocs) {
-			await storeFailedDocument(doc, "Missing required fields (createdAt, monitorId, teamId, or type)");
-			stats.totalFailed++;
+			lastProcessedId = lastDocument._id;
 		}
-
-		await cursor.close();
 
 		return stats;
 	} catch (error) {
